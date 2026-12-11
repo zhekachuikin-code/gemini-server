@@ -392,6 +392,22 @@ async function fetchImagePart(rawUrl) {
     throw new Error('забагато перенаправлень');
 }
 
+// Віддає зображення за URL у base64 — щоб браузер міг скачати фото товару/лого
+// (напряму з чужого сайту заважає CORS). Той самий захист від SSRF і код доступу.
+app.post('/api/ref-image', async (req, res) => {
+    if (IMAGE_ACCESS_CODE && req.get('x-access-code') !== IMAGE_ACCESS_CODE) {
+        return res.status(401).json({ ok: false, code: 'access', error: 'Невірний або відсутній код доступу' });
+    }
+    const { url } = req.body;
+    if (typeof url !== 'string' || !url.trim()) return res.status(400).json({ ok: false, error: 'Порожній url' });
+    try {
+        const part = await fetchImagePart(url.trim());
+        res.json({ ok: true, mimeType: part.inlineData.mimeType, data: part.inlineData.data });
+    } catch (e) {
+        res.status(400).json({ ok: false, error: 'Не вдалося завантажити зображення: ' + e.message });
+    }
+});
+
 function extractImage(data) {
     const parts = data.candidates?.[0]?.content?.parts;
     if (!Array.isArray(parts)) return null;
