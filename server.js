@@ -1,19 +1,21 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const dns = require('dns').promises;
+const net = require('net');
 
 const app = express();
 
 app.use(cors({
     origin: '*',
     methods: ['POST', 'GET', 'OPTIONS'],
-    allowedHeaders: ['Content-Type']
+    allowedHeaders: ['Content-Type', 'x-access-code']
 }));
 
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
-const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+const GEMINI_BASE = process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta';
 
 const apiKeys = process.env.GEMINI_KEYS ? process.env.GEMINI_KEYS.split(',').map(k => k.trim()).filter(Boolean) : [];
 let currentKeyIndex = 0;
@@ -323,6 +325,201 @@ app.post('/api/tts', async (req, res) => {
     res.status(500).json({ ok: false, error: 'Все ключи недоступны' });
 });
 
+// ─── ГЕНЕРАЦІЯ ЗОБРАЖЕНЬ (банери) ─────────────────────────────────────────────
+// Картинки коштують помітно дорожче за текст, тому тут є кілька запобіжників:
+//  • білий список моделей (клієнт не може підставити довільну);
+//  • необов'язковий код доступу IMAGE_ACCESS_CODE (заголовок x-access-code);
+//  • ліміт запитів на годину IMAGE_MAX_PER_HOUR;
+//  • запасні моделі за замовчуванням ВИМКНЕНІ — щоб запит на «дешеву» модель
+//    непомітно не пішов на дорогу. Увімкнути: GEMINI_IMAGE_FALLBACK_MODELS=a,b
+const splitList = s => (s || '').split(',').map(x => x.trim()).filter(Boolean);
+const IMAGE_MODELS_ALLOWED = splitList(process.env.GEMINI_IMAGE_MODELS ||
+    'gemini-nano-banana-3,gemini-3-pro-image,gemini-3.1-flash-image,gemini-3.1-flash-lite-image,gemini-nano-banana-2.1,gemini-2.5-flash-image');
+const IMAGE_DEFAULT_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-nano-banana-3';
+const IMAGE_FALLBACK_MODELS = splitList(process.env.GEMINI_IMAGE_FALLBACK_MODELS);
+const IMAGE_ACCESS_CODE = process.env.IMAGE_ACCESS_CODE || '';
+const IMAGE_MAX_PER_HOUR = parseInt(process.env.IMAGE_MAX_PER_HOUR || '60', 10);
+const IMAGE_REQUEST_TIMEOUT_MS = parseInt(process.env.IMAGE_REQUEST_TIMEOUT_MS || '110000', 10);
+const IMAGE_TOTAL_BUDGET_MS = parseInt(process.env.IMAGE_TOTAL_BUDGET_MS || '150000', 10);
+const ASPECT_RATIOS = new Set(['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9']);
+const REF_IMAGE_MAX_BYTES = 8 * 1024 * 1024;
+const imageHits = []; // часові мітки запитів за останню годину
+
+function isPrivateIp(ip) {
+    if (net.isIPv4(ip)) {
+        const [a, b] = ip.split('.').map(Number);
+        return a === 0 || a === 10 || a === 127 || a >= 224 ||
+            (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
+            (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+    }
+    if (net.isIPv6(ip)) {
+        const l = ip.toLowerCase();
+        if (l === '::1' || l === '::' || l.startsWith('fc') || l.startsWith('fd') || l.startsWith('fe80')) return true;
+        const m = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(l);
+        return m ? isPrivateIp(m[1]) : false;
+    }
+    return true;
+}
+
+// Сервер сам завантажує фото товару / логотип за URL (браузер не може через CORS).
+// Захист від SSRF: лише http(s), заборонені внутрішні адреси, ручна обробка редіректів.
+async function fetchImagePart(rawUrl) {
+    let url = new URL(rawUrl);
+    for (let hop = 0; hop < 4; hop++) {
+        if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('дозволені лише http(s) посилання');
+        const host = url.hostname.replace(/^\[|\]$/g, '');
+        const addrs = net.isIP(host) ? [{ address: host }] : await dns.lookup(host, { all: true });
+        if (!addrs.length || addrs.some(a => isPrivateIp(a.address))) throw new Error('адреса заборонена');
+
+        const r = await fetch(url, {
+            redirect: 'manual',
+            signal: AbortSignal.timeout(15000),
+            headers: { 'User-Agent': 'Mozilla/5.0 (compatible; KlondajkBot/1.0)' }
+        });
+        if (r.status >= 300 && r.status < 400 && r.headers.get('location')) {
+            url = new URL(r.headers.get('location'), url);
+            continue;
+        }
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const type = (r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        if (!['image/jpeg', 'image/png', 'image/webp'].includes(type)) throw new Error('непідтримуваний тип файлу: ' + (type || 'невідомий'));
+        const len = parseInt(r.headers.get('content-length') || '0', 10);
+        if (len > REF_IMAGE_MAX_BYTES) throw new Error('файл завеликий');
+        const buf = Buffer.from(await r.arrayBuffer());
+        if (buf.length > REF_IMAGE_MAX_BYTES) throw new Error('файл завеликий');
+        return { inlineData: { mimeType: type, data: buf.toString('base64') } };
+    }
+    throw new Error('забагато перенаправлень');
+}
+
+function extractImage(data) {
+    const parts = data.candidates?.[0]?.content?.parts;
+    if (!Array.isArray(parts)) return null;
+    const img = parts.find(p => (p.inlineData || p.inline_data)?.data);
+    if (!img) return null;
+    const d = img.inlineData || img.inline_data;
+    return { data: d.data, mimeType: d.mimeType || d.mime_type || 'image/png' };
+}
+
+app.post('/api/image', async (req, res) => {
+    if (IMAGE_ACCESS_CODE && req.get('x-access-code') !== IMAGE_ACCESS_CODE) {
+        return res.status(401).json({ ok: false, code: 'access', error: 'Невірний або відсутній код доступу' });
+    }
+    if (!apiKeys.length) {
+        return res.status(500).json({ ok: false, error: 'Секретные ключи не настроены' });
+    }
+
+    const { prompt, model, aspectRatio, images, productUrl, logoUrl } = req.body;
+    if (typeof prompt !== 'string' || !prompt.trim()) {
+        return res.status(400).json({ ok: false, error: 'Порожній prompt' });
+    }
+    if (model && !IMAGE_MODELS_ALLOWED.includes(model)) {
+        return res.status(400).json({ ok: false, error: 'Модель не дозволена: ' + model });
+    }
+    const ratio = ASPECT_RATIOS.has(aspectRatio) ? aspectRatio : '1:1';
+
+    // Фото товару: або base64 з браузера (images[0]), або URL, який завантажимо тут.
+    // Логотип: лише за URL.
+    const parts = [{ text: prompt }];
+    try {
+        let productPart = null;
+        const up = Array.isArray(images) ? images[0] : null;
+        if (up && typeof up.data === 'string' && up.data.length) {
+            productPart = { inlineData: { mimeType: up.mimeType || 'image/jpeg', data: up.data } };
+        } else if (typeof productUrl === 'string' && productUrl.trim()) {
+            productPart = await fetchImagePart(productUrl.trim());
+        }
+        if (productPart) {
+            parts.push({ text: 'REFERENCE IMAGE 1 — PRODUCT PHOTO (reproduce exactly):' }, productPart);
+        }
+        if (typeof logoUrl === 'string' && logoUrl.trim()) {
+            parts.push({ text: 'REFERENCE IMAGE ' + (productPart ? 2 : 1) + ' — BRAND LOGO (place as-is, do not alter):' },
+                await fetchImagePart(logoUrl.trim()));
+        }
+    } catch (e) {
+        return res.status(400).json({ ok: false, error: 'Не вдалося отримати референс-зображення: ' + e.message });
+    }
+
+    const now = Date.now();
+    while (imageHits.length && now - imageHits[0] > 3600000) imageHits.shift();
+    if (imageHits.length >= IMAGE_MAX_PER_HOUR) {
+        return res.status(429).json({ ok: false, error: `Ліміт ${IMAGE_MAX_PER_HOUR} зображень на годину вичерпано` });
+    }
+    imageHits.push(now);
+
+    const requested = model || IMAGE_DEFAULT_MODEL;
+    const chain = [requested, ...IMAGE_FALLBACK_MODELS.filter(m => m !== requested && IMAGE_MODELS_ALLOWED.includes(m))];
+    const started = Date.now();
+    const timeLeft = () => IMAGE_TOTAL_BUDGET_MS - (Date.now() - started);
+    let lastError = '';
+    let retryable = false;
+
+    outer:
+    for (const m of chain) {
+        let attempts = 0;
+        let useImageConfig = true;
+
+        while (attempts < apiKeys.length) {
+            if (timeLeft() < 10000) { lastError = lastError || 'вичерпано загальний час очікування'; retryable = true; break outer; }
+            const currentKey = apiKeys[currentKeyIndex];
+            try {
+                const generationConfig = { responseModalities: ['TEXT', 'IMAGE'] };
+                if (useImageConfig) generationConfig.imageConfig = { aspectRatio: ratio };
+
+                const response = await fetch(`${GEMINI_BASE}/models/${m}:generateContent`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': currentKey },
+                    body: JSON.stringify({ contents: [{ parts }], generationConfig }),
+                    signal: AbortSignal.timeout(Math.min(IMAGE_REQUEST_TIMEOUT_MS, timeLeft()))
+                });
+                const data = await response.json();
+
+                if (data.error) {
+                    lastError = data.error.message || String(data.error.code);
+                    const kind = classifyError(data.error);
+                    if (kind === 'overloaded') { console.log(`[img ${m}] перевантажена → далі`); retryable = true; break; }
+                    if (kind === 'model_missing') { console.log(`[img ${m}] недоступна: ${lastError} → далі`); break; }
+                    if (data.error.code === 400 && useImageConfig && /image.?config|aspect/i.test(lastError)) {
+                        console.log(`[img ${m}] не приймає imageConfig → повтор без нього`);
+                        useImageConfig = false;
+                        continue;
+                    }
+                    console.log(`[img ${m}] ключ #${currentKeyIndex}: ${kind === 'quota' ? 'ліміт/квота' : lastError}, наступний ключ...`);
+                    currentKeyIndex = (currentKeyIndex + 1) % apiKeys.length;
+                    attempts++;
+                    continue;
+                }
+
+                const img = extractImage(data);
+                if (!img) {
+                    const txt = (data.candidates?.[0]?.content?.parts || []).map(p => p.text).filter(Boolean).join(' ').slice(0, 200);
+                    lastError = 'модель не повернула зображення: ' +
+                        (data.candidates?.[0]?.finishReason || data.promptFeedback?.blockReason || 'unknown') + (txt ? ' — ' + txt : '');
+                    console.log(`[img ${m}] ${lastError}`);
+                    break;
+                }
+                return res.json({ ok: true, image: img.data, mimeType: img.mimeType, model: m, aspectRatio: useImageConfig ? ratio : null });
+
+            } catch (error) {
+                lastError = error.message;
+                if (error.name === 'TimeoutError' || error.name === 'AbortError') {
+                    console.log(`[img ${m}] таймаут → далі`);
+                    retryable = true;
+                    break;
+                }
+                console.log(`[img ${m}] ключ #${currentKeyIndex} виняток: ${error.message}`);
+                currentKeyIndex = (currentKeyIndex + 1) % apiKeys.length;
+                attempts++;
+            }
+        }
+    }
+
+    res.status(retryable ? 503 : 500).json({
+        ok: false,
+        error: retryable ? 'Модель зображень перевантажена або відповідає надто довго: ' + lastError : 'Не вдалося згенерувати: ' + lastError
+    });
+});
+
 // Перевірка що сервер живий
 app.get('/health', (req, res) => {
     res.json({
@@ -330,6 +527,7 @@ app.get('/health', (req, res) => {
         keys: apiKeys.length,
         currentKey: currentKeyIndex,
         models: DEFAULT_CHAIN,
+        image: { default: IMAGE_DEFAULT_MODEL, allowed: IMAGE_MODELS_ALLOWED, accessCode: !!IMAGE_ACCESS_CODE },
         tasks: Object.fromEntries(Object.keys(TASK_PRIMARY).map(t => [t, chainFor(t)]))
     });
 });
